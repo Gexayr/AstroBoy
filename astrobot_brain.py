@@ -45,7 +45,10 @@ import serial.tools.list_ports
 # ---------------------------------------------------------------- настройки
 
 WAKE_WORDS = ["астро", "astro", "աստրո"]      # обращение к роботу
-CONVERSATION_WINDOW = 20      # сек: после ответа можно говорить без "Астро"
+# Разговор как с умной колонкой: один раз "Астро" — и дальше говорите без него.
+# Если после ответа робота молчать FOLLOWUP_WAIT секунд — разговор закончен, снова нужно "Астро".
+FOLLOWUP_WAIT = float(os.environ.get("ASTROBOT_FOLLOWUP", "3"))
+BYE_WORDS = ["пока", "хватит", "стоп", "до свидания", "bye", "stop", "ցտեսություն"]
 LLM_BACKEND = os.environ.get("ASTROBOT_LLM", "gemini" if os.environ.get("GEMINI_API_KEY") else "claude")
 LLM_MODEL = os.environ.get("ASTROBOT_MODEL", "gemini-2.5-flash,gemini-3.5-flash-lite" if LLM_BACKEND == "gemini" else "claude-haiku-5-5")
 
@@ -324,19 +327,49 @@ def listen_loop(body, brain, voice, eyes, lang):
         print("[слух] калибрую шум, помолчите секунду...")
         rec.adjust_for_ambient_noise(source, duration=1)
 
-    awake_until = 0
-    print(f'[слух] готов. Скажите: "Астро, привет!"')
+    in_conversation = False
+    print(f'[слух] готов. Скажите: "Астро, привет!" (или просто "Астро")')
+
+    def end_conversation(why):
+        nonlocal in_conversation
+        in_conversation = False
+        print(f"[слух] разговор закончен ({why}). Чтобы начать снова — \"Астро\"")
+        body.send("EMO:idle")
+
+    def answer(text):
+        if eyes:
+            eyes.paused.set()
+        body.send("EMO:think")
+        try:
+            ans = brain.reply(text)
+        except Exception as e:  # сеть, ключ, лимиты
+            print(f"[мозг] ошибка: {e}")
+            ans = {"say": "Ой, у меня что-то с мозгом. Попробуй ещё раз.", "emotion": "confused", "action": "none"}
+        print(f"[робот] {ans['say']}  ({ans['emotion']}, {ans['action']})")
+        body.send("LOOK:center")
+        body.send(f"EMO:{ans['emotion']}")
+        if ans["action"] != "none":
+            body.send(f"ANIM:{ans['action']}")
+        voice.say(ans["say"])
+        if eyes:
+            eyes.paused.clear()
 
     while True:
         # касание головы = "я тебя слушаю"
         while not body.events.empty():
-            if body.events.get().startswith("TOUCH:head"):
-                awake_until = time.time() + CONVERSATION_WINDOW
+            if body.events.get().startswith("TOUCH:head") and not in_conversation:
+                in_conversation = True
+                print("[слух] коснулись головы — слушаю")
 
+        if in_conversation:
+            body.send("EMO:listen")
         with mic as source:
             try:
-                audio = rec.listen(source, timeout=5, phrase_time_limit=10)
+                # в разговоре ждём начала фразы только FOLLOWUP_WAIT секунд
+                audio = rec.listen(source, timeout=FOLLOWUP_WAIT if in_conversation else 5, phrase_time_limit=10)
             except sr.WaitTimeoutError:
+                if in_conversation:
+                    end_conversation("тишина")
                 continue
         try:
             text = rec.recognize_google(audio, language=lang["stt"])
@@ -349,31 +382,26 @@ def listen_loop(body, brain, voice, eyes, lang):
 
         low = text.lower()
         called = any(w in low for w in WAKE_WORDS)
-        if not called and time.time() > awake_until:
+        if not called and not in_conversation:
             print(f"[слух] (не мне) {text}")
             continue
-
         print(f"[человек] {text}")
-        if eyes:
-            eyes.paused.set()
-        body.send("EMO:listen")
-        body.send("EMO:think")
-        try:
-            ans = brain.reply(text)
-        except Exception as e:  # сеть, ключ, лимиты
-            print(f"[мозг] ошибка: {e}")
-            ans = {"say": "Ой, у меня что-то с мозгом. Попробуй ещё раз.", "emotion": "confused", "action": "none"}
 
-        print(f"[робот] {ans['say']}  ({ans['emotion']}, {ans['action']})")
-        body.send("LOOK:center")
-        body.send(f"EMO:{ans['emotion']}")
-        if ans["action"] != "none":
-            body.send(f"ANIM:{ans['action']}")
-        voice.say(ans["say"])
-        body.send("EMO:idle")
-        if eyes:
-            eyes.paused.clear()
-        awake_until = time.time() + CONVERSATION_WINDOW
+        # сказали только "Астро" — отзываемся и слушаем дальше
+        rest = re.sub(r"[^\w\s]", " ", low)
+        for w in WAKE_WORDS:
+            rest = rest.replace(w, " ")
+        if called and not rest.strip():
+            in_conversation = True
+            print("[робот] Да?")
+            body.send("EMO:happy")
+            voice.say("Да?")
+            continue
+
+        in_conversation = True
+        answer(text)
+        if any(re.search(rf"\b{w}\b", low) for w in BYE_WORDS):
+            end_conversation("попрощались")
 
 
 # ---------------------------------------------------------------- ручной режим
