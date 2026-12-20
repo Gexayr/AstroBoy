@@ -49,11 +49,11 @@ CONVERSATION_WINDOW = 20      # сек: после ответа можно го�
 LLM_BACKEND = os.environ.get("ASTROBOT_LLM", "gemini" if os.environ.get("GEMINI_API_KEY") else "claude")
 LLM_MODEL = os.environ.get("ASTROBOT_MODEL", "gemini-2.5-flash,gemini-3.5-flash-lite" if LLM_BACKEND == "gemini" else "claude-haiku-5-5")
 
-# Голос: мужской голос, поднятый по тону + чуть быстрее = "мальчик-робот".
+# Голос: женский голос, поднятый по тону + быстрее = тонкий детский голос робота.
 # Тоньше/толще: меняйте pitch (+0Hz обычный, +70Hz совсем тонкий). Можно задать в .env:
-#   ASTROBOT_VOICE=ru-RU-DmitryNeural  ASTROBOT_PITCH=+70Hz  ASTROBOT_RATE=+25%
+#   ASTROBOT_VOICE=ru-RU-SvetlanaNeural  ASTROBOT_PITCH=+50Hz  ASTROBOT_RATE=+25%
 LANGS = {
-    "ru": {"stt": "ru-RU", "voice": "ru-RU-DmitryNeural", "pitch": "+70Hz", "rate": "+25%", "gtts": "ru", "name": "русском"},
+    "ru": {"stt": "ru-RU", "voice": "ru-RU-SvetlanaNeural", "pitch": "+50Hz", "rate": "+25%", "gtts": "ru", "name": "русском"},
     # армянского голоса в Edge TTS сейчас нет: по-армянски Астро отвечает пока только текстом
     "hy": {"stt": "hy-AM", "voice": "hy-AM-HaykNeural", "pitch": "+45Hz", "rate": "+10%", "gtts": None, "name": "армянском"},
     "en": {"stt": "en-US", "voice": "en-US-AnaNeural", "pitch": "+10Hz", "rate": "+5%", "gtts": "en", "name": "английском"},
