@@ -9,4 +9,9 @@ fi
 python3 -m venv .venv
 .venv/bin/pip install -U pip
 .venv/bin/pip install -r requirements.txt
+# армянский офлайн-голос (Piper, ~60 МБ)
+mkdir -p models
+for f in hy_AM-gor-medium.onnx hy_AM-gor-medium.onnx.json; do
+  [ -f "models/$f" ] || curl -fL -o "models/$f" "https://huggingface.co/davit312/piper-TTS-Armenian/resolve/main/v3/$f"
+done
 echo "Готово. Запуск: ./run.sh --manual"

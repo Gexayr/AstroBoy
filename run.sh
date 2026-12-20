@@ -7,6 +7,7 @@ LOG="logs/astrobot-$(date +%Y%m%d-%H%M%S).log"
 ln -sf "$(basename "$LOG")" logs/latest.log
 echo "Лог: $LOG"
 .venv/bin/python -u astrobot_brain.py "$@" 2>&1 | while IFS= read -r line; do
+  case "$line" in ALSA\ lib*|*[Jj]ack*|Cannot\ connect\ to\ server*) continue;; esac   # шум аудио-библиотек
   printf '%s\n' "$line"
   printf '%s %s\n' "$(date +%H:%M:%S)" "$line" >> "$LOG"
 done

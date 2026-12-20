@@ -48,31 +48,49 @@ WAKE_WORDS = ["астро", "astro", "աստրո"]      # обращение к 
 # Разговор как с умной колонкой: один раз "Астро" — и дальше говорите без него.
 # Если после ответа робота молчать FOLLOWUP_WAIT секунд — разговор закончен, снова нужно "Астро".
 FOLLOWUP_WAIT = float(os.environ.get("ASTROBOT_FOLLOWUP", "3"))
+EDGE_TIMEOUT = 3.0            # сек: сколько ждать основной голос
 BYE_WORDS = ["пока", "хватит", "стоп", "до свидания", "bye", "stop", "ցտեսություն"]
 LLM_BACKEND = os.environ.get("ASTROBOT_LLM", "gemini" if os.environ.get("GEMINI_API_KEY") else "claude")
 LLM_MODEL = os.environ.get("ASTROBOT_MODEL", "gemini-2.5-flash,gemini-3.5-flash-lite" if LLM_BACKEND == "gemini" else "claude-haiku-5-5")
 
-# Голос: женский голос, поднятый по тону + быстрее = тонкий детский голос робота.
-# Тоньше/толще: меняйте pitch (+0Hz обычный, +70Hz совсем тонкий). Можно задать в .env:
-#   ASTROBOT_VOICE=ru-RU-SvetlanaNeural  ASTROBOT_PITCH=+50Hz  ASTROBOT_RATE=+25%
+# Астро понимает 3 языка и отвечает на том, на котором с ним заговорили.
+# Голос: женский, поднятый по тону + быстрее = тонкий детский голос робота.
+# Тоньше/толще: pitch (+0Hz обычный, +70Hz совсем тонкий), скорость: rate.
+# Армянского голоса нет ни в Edge, ни в Google — для него офлайн-голос Piper (скачивает setup.sh в models/).
 LANGS = {
-    "ru": {"stt": "ru-RU", "voice": "ru-RU-SvetlanaNeural", "pitch": "+50Hz", "rate": "+25%", "gtts": "ru", "name": "русском"},
-    # армянского голоса в Edge TTS сейчас нет: по-армянски Астро отвечает пока только текстом
-    "hy": {"stt": "hy-AM", "voice": "hy-AM-HaykNeural", "pitch": "+45Hz", "rate": "+10%", "gtts": None, "name": "армянском"},
-    "en": {"stt": "en-US", "voice": "en-US-AnaNeural", "pitch": "+10Hz", "rate": "+5%", "gtts": "en", "name": "английском"},
+    "ru": {"stt": "ru-RU", "voice": "ru-RU-SvetlanaNeural", "pitch": "+50Hz", "rate": "+25%", "gtts": "ru",
+           "name": "русский", "yes": "Да?"},
+    "en": {"stt": "en-US", "voice": "en-US-AnaNeural", "pitch": "+20Hz", "rate": "+15%", "gtts": "en",
+           "name": "английский", "yes": "Yes?"},
+    "hy": {"stt": "hy-AM", "voice": None, "pitch": "+50Hz", "rate": "+25%", "gtts": None,
+           "piper": os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "hy_AM-gor-medium.onnx"),
+           "name": "армянский", "yes": "Այո՞"},
 }
 
 EMOTIONS = ["happy", "angry", "tired", "default", "laugh", "confused", "nervous"]
-ACTIONS = ["none", "wave", "dance", "cheer", "no", "yes"]
+ACTIONS = ["none", "wave", "dance", "cheer", "no", "yes",
+           "look_left", "look_right", "look_up", "look_down", "look_center"]
+# как действие превращается в команды для Arduino (ANIM — жест, остальное — поза головы)
+ACTION_CMDS = {
+    "look_left": ["HEAD:150", "LOOK:left"],
+    "look_right": ["HEAD:30", "LOOK:right"],
+    "look_up": ["NOD:120", "LOOK:up"],
+    "look_down": ["NOD:65", "LOOK:down"],
+    "look_center": ["HEAD:90", "NOD:90", "LOOK:center"],
+}
 
 SYSTEM_PROMPT = """Ты — AstroBot, маленький весёлый робот-компаньон ростом 28 см.
 У тебя есть глаза-экран, голова, которая поворачивается и кивает, и две руки.
 Ты дружелюбный, любопытный, с чувством юмора, говоришь с детьми и взрослыми.
-Отвечай КОРОТКО: 1–2 предложения, как в живом разговоре. Отвечай на {lang} языке.
+Ты говоришь на трёх языках: русском (ru), английском (en) и армянском (hy).
+ВСЕГДА отвечай на том языке, на котором к тебе обратились (армянский — армянскими буквами).
+Отвечай КОРОТКО: 1–2 предложения, как в живом разговоре.
 Отвечай ТОЛЬКО JSON без пояснений, в формате:
-{{"say": "что сказать вслух", "emotion": "одно из {emotions}", "action": "одно из {actions}"}}
+{{"say": "что сказать вслух", "lang": "ru|en|hy", "emotion": "одно из {emotions}", "action": "одно из {actions}"}}
 Подбирай emotion и action по смыслу: привет -> wave, радость -> cheer, танец -> dance,
-согласие -> yes, несогласие -> no, шутка -> laugh, непонятно -> confused."""
+согласие -> yes, несогласие -> no, шутка -> laugh, непонятно -> confused.
+Просят повернуть голову или посмотреть куда-то -> look_left / look_right / look_up / look_down / look_center
+(если сторона не сказана — выбери сам)."""
 
 # ---------------------------------------------------------------- связь с Arduino
 
@@ -125,55 +143,82 @@ class Body:
 
 
 class Voice:
-    def __init__(self, lang):
+    """Говорит на языке ответа: ru/en — Edge TTS (запасной gTTS), hy — офлайн-модель Meta MMS."""
+
+    def __init__(self):
         import pygame
         self.pygame = pygame
         pygame.mixer.init()
-        self.voice_name = os.environ.get("ASTROBOT_VOICE", lang["voice"])
-        self.pitch = os.environ.get("ASTROBOT_PITCH", lang["pitch"])
-        self.rate = os.environ.get("ASTROBOT_RATE", lang["rate"])
-        self.gtts_lang = lang["gtts"]
         self.edge_down_until = 0   # если Edge не отвечает — минуту сразу говорим запасным голосом
-        print(f"[голос] {self.voice_name} pitch={self.pitch} rate={self.rate}")
+        self.offline = {}          # загруженные офлайн-голоса (грузятся при первом использовании)
+        for code, l in LANGS.items():
+            print(f"[голос] {code}: {l['voice'] or l.get('piper')} pitch={l['pitch']} rate={l['rate']}")
 
-    def _edge(self, text, path):
+    def _edge(self, text, l, path):
         import edge_tts
-        if time.time() < self.edge_down_until:
+        if not l["voice"] or time.time() < self.edge_down_until:
             return False
-        for attempt in range(3):   # сервис Edge иногда рвёт соединение — пробуем ещё раз
-            try:
-                asyncio.run(edge_tts.Communicate(text, self.voice_name, pitch=self.pitch, rate=self.rate).save(path))
-                if os.path.getsize(path) > 0:
-                    return True
-            except Exception as e:
-                print(f"[голос] Edge TTS попытка {attempt + 1}: {type(e).__name__}")
-            time.sleep(0.4)
-        self.edge_down_until = time.time() + 60
+        # Edge иногда "висит" по 10+ секунд и рвёт соединение — ждём не дольше EDGE_TIMEOUT,
+        # а потом 5 минут сразу говорим запасным голосом
+        comm = edge_tts.Communicate(text, l["voice"], pitch=l["pitch"], rate=l["rate"])
+        try:
+            asyncio.run(asyncio.wait_for(comm.save(path), EDGE_TIMEOUT))
+            if os.path.getsize(path) > 0:
+                return True
+        except Exception as e:
+            print(f"[голос] Edge TTS не ответил ({type(e).__name__}), 5 минут говорю запасным голосом")
+        self.edge_down_until = time.time() + 300
         return False
 
-    def _gtts(self, text, path):
-        """Запасной голос (Google). Он женский, поэтому поднимаем тон через ffmpeg, если он есть."""
-        if not self.gtts_lang:
+    @staticmethod
+    def _pitch_up(src, dst, rate, factor):
+        """Тоньше и быстрее через ffmpeg (если его нет — как есть). rate — частота исходника."""
+        if shutil.which("ffmpeg"):
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af",
+                            f"asetrate={rate}*{factor},aresample=24000,atempo=1.05", dst], check=True)
+            os.remove(src)
+        else:
+            os.replace(src, dst)
+
+    def _gtts(self, text, l, path):
+        """Запасной голос (Google), поднимаем тон."""
+        if not l["gtts"]:
             return False
         try:
             from gtts import gTTS
             raw = path + ".raw.mp3"
-            gTTS(text, lang=self.gtts_lang).save(raw)
-            if shutil.which("ffmpeg"):
-                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-af",
-                                "asetrate=24000*1.32,aresample=24000,atempo=1.05", path], check=True)
-                os.remove(raw)
-            else:
-                os.replace(raw, path)
+            gTTS(text, lang=l["gtts"]).save(raw)
+            self._pitch_up(raw, path, 24000, 1.32)
             print("[голос] говорю запасным голосом (gTTS)")
             return True
         except Exception as e:
             print(f"[голос] gTTS не сработал: {e}")
             return False
 
-    def say(self, text):
+    def _piper(self, text, l, path):
+        """Армянский: офлайн-голос Piper (models/hy_AM-gor-medium.onnx), голос мужской — поднимаем тон."""
+        model = l.get("piper")
+        if not model or not os.path.exists(model):
+            return False
+        try:
+            import wave
+            from piper import PiperVoice
+            if model not in self.offline:
+                self.offline[model] = PiperVoice.load(model)
+            v = self.offline[model]
+            raw = path + ".raw.wav"
+            with wave.open(raw, "wb") as w:
+                v.synthesize_wav(text, w)
+            self._pitch_up(raw, path, v.config.sample_rate, 1.4)
+            return True
+        except Exception as e:
+            print(f"[голос] армянский голос не сработал: {e}")
+            return False
+
+    def say(self, text, lang="ru"):
+        l = LANGS.get(lang, LANGS["ru"])
         path = os.path.join(tempfile.gettempdir(), f"astrobot_{time.time_ns()}.mp3")
-        if not (self._edge(text, path) or self._gtts(text, path)):
+        if not (self._edge(text, l, path) or self._gtts(text, l, path) or self._piper(text, l, path)):
             print("[голос] не получилось озвучить, ответ только текстом")
             return
         m = self.pygame.mixer.music
@@ -192,7 +237,7 @@ class Voice:
 
 
 class Brain:
-    def __init__(self, lang_name):
+    def __init__(self):
         self.client = None
         if LLM_BACKEND == "gemini" and os.environ.get("GEMINI_API_KEY"):
             from google import genai
@@ -204,12 +249,12 @@ class Brain:
             print("[мозг] нет ключа ИИ (GEMINI_API_KEY или ANTHROPIC_API_KEY) — разговор отключён, остальное работает")
         if self.client:
             print(f"[мозг] {LLM_BACKEND}, модель {LLM_MODEL}")
-        self.system = SYSTEM_PROMPT.format(lang=lang_name, emotions=EMOTIONS, actions=ACTIONS)
+        self.system = SYSTEM_PROMPT.format(emotions=EMOTIONS, actions=ACTIONS)
         self.history = []
 
     def reply(self, text):
         if not self.client:
-            return {"say": "Мой мозг пока не подключён к интернету.", "emotion": "confused", "action": "none"}
+            return {"say": "Мой мозг пока не подключён к интернету.", "lang": "ru", "emotion": "confused", "action": "none"}
         self.history.append({"role": "user", "content": text})
         self.history = self.history[-10:]  # короткая память: последние 5 обменов
         if LLM_BACKEND == "gemini":
@@ -253,7 +298,17 @@ class Brain:
         say = data.get("say") or raw.strip()
         emotion = data.get("emotion") if data.get("emotion") in EMOTIONS else "happy"
         action = data.get("action") if data.get("action") in ACTIONS else "none"
-        return {"say": say, "emotion": emotion, "action": action}
+        lang = data.get("lang") if data.get("lang") in LANGS else detect_lang(say)
+        return {"say": say, "lang": lang, "emotion": emotion, "action": action}
+
+
+def detect_lang(text):
+    """По буквам: армянские -> hy, кириллица -> ru, иначе en."""
+    if re.search(r"[\u0531-\u058F]", text):
+        return "hy"
+    if re.search(r"[а-яА-ЯёЁ]", text):
+        return "ru"
+    return "en"
 
 
 # ---------------------------------------------------------------- зрение
@@ -317,15 +372,44 @@ class Eyes(threading.Thread):
 # ---------------------------------------------------------------- слух
 
 
+def recognize_any(rec, audio, main_lang):
+    """Распознаём сразу на всех языках (параллельно) и берём самый уверенный вариант."""
+    import concurrent.futures
+    import speech_recognition as sr
+
+    def one(code):
+        try:
+            res = rec.recognize_google(audio, language=LANGS[code]["stt"], show_all=True)
+        except sr.RequestError as e:
+            print(f"[слух] нет связи с распознаванием: {e}")
+            return code, "", -1
+        if not res or not res.get("alternative"):
+            return code, "", -1
+        alt = res["alternative"][0]
+        text = alt.get("transcript", "")
+        conf = alt.get("confidence", 0.5)   # Google не всегда даёт уверенность
+        # текст должен быть "своими" буквами: иначе это чужой язык, записанный транслитом
+        if detect_lang(text) != code and not (code == "en" and detect_lang(text) == "en"):
+            conf -= 0.5
+        if code == main_lang:
+            conf += 0.05                     # при равенстве — основной язык
+        return code, text, conf
+
+    with concurrent.futures.ThreadPoolExecutor(len(LANGS)) as ex:
+        results = list(ex.map(one, LANGS))
+    code, text, conf = max(results, key=lambda r: r[2])
+    return (text, code) if text else ("", main_lang)
+
+
 def listen_loop(body, brain, voice, eyes, lang):
     import speech_recognition as sr
 
     rec = sr.Recognizer()
-    rec.pause_threshold = 0.8
+    rec.pause_threshold = 0.6     # сколько тишины = фраза закончилась
     mic = sr.Microphone()
-    with mic as source:
-        print("[слух] калибрую шум, помолчите секунду...")
-        rec.adjust_for_ambient_noise(source, duration=1)
+    source = mic.__enter__()   # микрофон открываем один раз: переоткрытие на каждую фразу — лишние задержки
+    print("[слух] калибрую шум, помолчите секунду...")
+    rec.adjust_for_ambient_noise(source, duration=1)
 
     in_conversation = False
     print(f'[слух] готов. Скажите: "Астро, привет!" (или просто "Астро")')
@@ -345,12 +429,15 @@ def listen_loop(body, brain, voice, eyes, lang):
         except Exception as e:  # сеть, ключ, лимиты
             print(f"[мозг] ошибка: {e}")
             ans = {"say": "Ой, у меня что-то с мозгом. Попробуй ещё раз.", "emotion": "confused", "action": "none"}
-        print(f"[робот] {ans['say']}  ({ans['emotion']}, {ans['action']})")
-        body.send("LOOK:center")
+        print(f"[робот:{ans['lang']}] {ans['say']}  ({ans['emotion']}, {ans['action']})")
         body.send(f"EMO:{ans['emotion']}")
-        if ans["action"] != "none":
+        if ans["action"] in ACTION_CMDS:
+            for cmd in ACTION_CMDS[ans["action"]]:
+                body.send(cmd)
+        elif ans["action"] != "none":
+            body.send("LOOK:center")
             body.send(f"ANIM:{ans['action']}")
-        voice.say(ans["say"])
+        voice.say(ans["say"], ans["lang"])
         if eyes:
             eyes.paused.clear()
 
@@ -363,21 +450,21 @@ def listen_loop(body, brain, voice, eyes, lang):
 
         if in_conversation:
             body.send("EMO:listen")
-        with mic as source:
-            try:
-                # в разговоре ждём начала фразы только FOLLOWUP_WAIT секунд
-                audio = rec.listen(source, timeout=FOLLOWUP_WAIT if in_conversation else 5, phrase_time_limit=10)
-            except sr.WaitTimeoutError:
-                if in_conversation:
-                    end_conversation("тишина")
-                continue
+        try:   # выбрасываем звук, накопившийся пока робот говорил (чтобы не слышал сам себя)
+            st = source.stream.pyaudio_stream
+            while st.get_read_available() >= source.CHUNK:
+                st.read(source.CHUNK, exception_on_overflow=False)
+        except Exception:
+            pass
         try:
-            text = rec.recognize_google(audio, language=lang["stt"])
-        except sr.UnknownValueError:
+            # в разговоре ждём начала фразы только FOLLOWUP_WAIT секунд
+            audio = rec.listen(source, timeout=FOLLOWUP_WAIT if in_conversation else 5, phrase_time_limit=10)
+        except sr.WaitTimeoutError:
+            if in_conversation:
+                end_conversation("тишина")
             continue
-        except sr.RequestError as e:
-            print(f"[слух] нет связи с распознаванием: {e}")
-            time.sleep(2)
+        text, heard_lang = recognize_any(rec, audio, lang)
+        if not text:
             continue
 
         low = text.lower()
@@ -385,7 +472,7 @@ def listen_loop(body, brain, voice, eyes, lang):
         if not called and not in_conversation:
             print(f"[слух] (не мне) {text}")
             continue
-        print(f"[человек] {text}")
+        print(f"[человек:{heard_lang}] {text}")
 
         # сказали только "Астро" — отзываемся и слушаем дальше
         rest = re.sub(r"[^\w\s]", " ", low)
@@ -393,9 +480,10 @@ def listen_loop(body, brain, voice, eyes, lang):
             rest = rest.replace(w, " ")
         if called and not rest.strip():
             in_conversation = True
-            print("[робот] Да?")
+            yes = LANGS[heard_lang]["yes"]
+            print(f"[робот] {yes}")
             body.send("EMO:happy")
-            voice.say("Да?")
+            voice.say(yes, heard_lang)
             continue
 
         in_conversation = True
@@ -423,7 +511,7 @@ def manual_mode(body):
 def main():
     ap = argparse.ArgumentParser(description="AstroBot brain")
     ap.add_argument("--port", help="порт Arduino, напр. COM5 или /dev/ttyACM0")
-    ap.add_argument("--lang", default="ru", choices=LANGS.keys())
+    ap.add_argument("--lang", default="ru", choices=LANGS.keys(), help="основной язык (понимает все три)")
     ap.add_argument("--manual", action="store_true", help="только ручные команды")
     ap.add_argument("--no-camera", action="store_true")
     ap.add_argument("--camera", type=int, default=0, help="номер камеры (0 — встроенная)")
@@ -435,14 +523,14 @@ def main():
         manual_mode(body)
         return
 
-    lang = LANGS[args.lang]
+    lang = args.lang
     eyes = None
     if not args.no_camera:
         eyes = Eyes(body, args.camera, mirror=not args.no_mirror)
         eyes.start()
 
-    voice = Voice(lang)
-    brain = Brain(lang["name"])
+    voice = Voice()
+    brain = Brain()
     body.send("EMO:wake")
     body.send("ANIM:wave")
     try:

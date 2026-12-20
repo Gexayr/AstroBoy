@@ -3,7 +3,8 @@ SpeechRecognition
 pyaudio
 edge-tts
 pygame
-opencv-python
+opencv-python<5          # в OpenCV 5 убрали CascadeClassifier (поиск лица)
 anthropic
 google-genai
 gTTS
+piper-tts
