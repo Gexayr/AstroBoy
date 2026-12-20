@@ -380,10 +380,12 @@ def recognize_any(rec, audio, main_lang):
     def one(code):
         try:
             res = rec.recognize_google(audio, language=LANGS[code]["stt"], show_all=True)
+        except sr.UnknownValueError:   # ничего не разобрал на этом языке
+            return code, "", -1
         except sr.RequestError as e:
             print(f"[слух] нет связи с распознаванием: {e}")
             return code, "", -1
-        if not res or not res.get("alternative"):
+        if not isinstance(res, dict) or not res or not res.get("alternative"):
             return code, "", -1
         alt = res["alternative"][0]
         text = alt.get("transcript", "")
