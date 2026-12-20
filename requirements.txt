@@ -1,0 +1,9 @@
+pyserial
+SpeechRecognition
+pyaudio
+edge-tts
+pygame
+opencv-python
+anthropic
+google-genai
+gTTS
