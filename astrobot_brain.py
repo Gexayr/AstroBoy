@@ -49,6 +49,9 @@ import serial.tools.list_ports
 #   ASTROBOT_WAKE=робот,малыш
 WAKE_RE = re.compile(
     r"астробот|\b[аоa]стр[оауыe]?\b|astrobot|\b[ao]str[oa]?\b|\bastro\w*|աստր\w*|ասթր\w*"
+    # приветствие + похожее на "Астро" слово: "Hi Austro", "Hey Astra", "Барев аст", "Barev ostro", "Բարեւ Աստ..."
+    r"|\b(?:привет|прив|хай|эй|hi|hey|hello|hallo|барев|бари|barev|bari|բարև|բարեւ|բարի)[\s,!.]+"
+    r"(?:[аоa]с?ст|[aoau]u?st|остр|аустр|аст|ast|աստ|ասթ|օստ)\w*"
     + "".join(rf"|\b{re.escape(w.strip().lower())}\b"
               for w in os.environ.get("ASTROBOT_WAKE", "").split(",") if w.strip()),
     re.I)
@@ -553,9 +556,8 @@ def listen_loop(body, brain, voice, eyes, lang):
             continue
         print(f"[человек:{heard_lang}] {text}")
 
-        # сказали только "Астро" — отзываемся и слушаем дальше
+        # сказали только "Астро" — отзываемся "Да?" и слушаем; "Привет, Астро" — здоровается в ответ (через ИИ)
         rest = re.sub(r"[^\w\s]", " ", WAKE_RE.sub(" ", low))
-        rest = re.sub(r"\b(привет|эй|hey|hi|բարև)\b", " ", rest)   # "Привет, Астро" — тоже просто зов
         if called and not rest.strip():
             in_conversation = True
             yes = LANGS[heard_lang]["yes"]
