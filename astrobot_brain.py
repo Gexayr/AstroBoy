@@ -69,7 +69,7 @@ LANGS = {
 
 EMOTIONS = ["happy", "angry", "tired", "default", "laugh", "confused", "nervous"]
 ACTIONS = ["none", "wave", "dance", "cheer", "no", "yes",
-           "look_left", "look_right", "look_up", "look_down", "look_center"]
+           "look_left", "look_right", "look_up", "look_down", "look_center", "search"]
 # как действие превращается в команды для Arduino (ANIM — жест, остальное — поза головы)
 ACTION_CMDS = {
     "look_left": ["HEAD:150", "LOOK:left"],
@@ -90,7 +90,8 @@ SYSTEM_PROMPT = """Ты — AstroBot, маленький весёлый робо
 Подбирай emotion и action по смыслу: привет -> wave, радость -> cheer, танец -> dance,
 согласие -> yes, несогласие -> no, шутка -> laugh, непонятно -> confused.
 Просят повернуть голову или посмотреть куда-то -> look_left / look_right / look_up / look_down / look_center
-(если сторона не сказана — выбери сам)."""
+(если сторона не сказана — выбери сам).
+Просят найти их / поискать / "где я?" / "посмотри на меня" -> search."""
 
 # ---------------------------------------------------------------- связь с Arduino
 
@@ -315,57 +316,118 @@ def detect_lang(text):
 
 
 class Eyes(threading.Thread):
-    """Ищет лицо на веб-камере: поворачивает голову, здоровается."""
+    """Голова и камера: ищет человека поворотом шеи, следит за лицом, здоровается.
 
-    def __init__(self, body, camera_index=0, mirror=True):
+    Шея не крутится всё время: поиск = один проход от -60° до +60° (HEAD 30..150),
+    не нашёл — смотрит прямо и ждёт. Снова ищет только по просьбе ("найди меня").
+    Камера необязательна: без неё поиск — просто "оглядывается" и смотрит прямо.
+    """
+
+    SEARCH_FROM, SEARCH_TO = 30, 150   # 90 ± 60°
+    SEARCH_STEP, SEARCH_PAUSE = 10, 0.3
+    LOST_AFTER = 5                     # сек без лица -> голова в центр
+
+    def __init__(self, body, camera_index=0, mirror=True, use_camera=True):
         super().__init__(daemon=True)
         self.body = body
         self.camera_index = camera_index
         self.mirror = mirror
-        self.paused = threading.Event()   # на время разговора голова не дёргается
+        self.use_camera = use_camera
+        self.paused = threading.Event()      # на время разговора голова не дёргается
+        self.search_req = threading.Event()  # попросили поискать человека
         self.face_seen_at = 0
         self.head_angle = 90
         self.nod_angle = 90
+        self.cam = self.detector = None
 
-    def run(self):
+    def search(self):
+        self.search_req.set()
+
+    def _open_camera(self):
+        if not self.use_camera:
+            return
         import cv2
         cam = cv2.VideoCapture(self.camera_index)
         if not cam.isOpened():
-            print("[зрение] камера не найдена, работаю без неё")
+            print("[зрение] камера не найдена, работаю без неё (поиск — просто оглядывается)")
             return
-        detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        self.cam = cam
+        self.detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         print("[зрение] камера включена")
+
+    def _find_face(self):
+        """Самое большое лицо на кадре: (x, y, w, h) в кадре 320x240, или None."""
+        import cv2
+        ok, frame = self.cam.read()
+        if not ok:
+            return None
+        gray = cv2.cvtColor(cv2.resize(frame, (320, 240)), cv2.COLOR_BGR2GRAY)
+        faces = self.detector.detectMultiScale(gray, 1.2, 5, minSize=(40, 40))
+        return max(faces, key=lambda f: f[2] * f[3]) if len(faces) else None
+
+    def _look(self, angle):
+        self.head_angle = angle
+        self.body.send(f"HEAD:{int(angle)}")
+
+    def _greet(self):
+        print("[зрение] вижу человека!")
+        self.body.send("EMO:happy")
+        self.body.send("ANIM:wave")
+        self.face_seen_at = time.time()
+
+    def _do_search(self):
+        print("[голова] ищу человека: -60°..+60°")
+        self.body.send("LOOK:center")
+        a, b, st = self.SEARCH_FROM, self.SEARCH_TO, self.SEARCH_STEP
+        path = list(range(90, b + 1, st)) + list(range(b, a - 1, -st)) + list(range(a, 91, st))
+        for angle in path:
+            self._look(angle)
+            time.sleep(self.SEARCH_PAUSE)
+            if self.cam is not None and self._find_face() is not None:
+                print(f"[голова] нашёл на {angle}°")
+                self._greet()
+                return
+        print("[голова] никого не нашёл — смотрю прямо")
+        self._look(90)
+
+    def run(self):
+        self._open_camera()
         last_send = 0
         while True:
-            ok, frame = cam.read()
-            if not ok:
-                time.sleep(0.2)
+            if self.search_req.is_set():
+                self.search_req.clear()
+                self._do_search()
                 continue
-            small = cv2.resize(frame, (320, 240))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            faces = detector.detectMultiScale(gray, 1.2, 5, minSize=(40, 40))
+            if self.cam is None:
+                time.sleep(0.1)
+                continue
+
+            face = self._find_face()
             now = time.time()
+            if face is None:
+                # потеряли человека — не крутимся, а спокойно смотрим прямо
+                if self.face_seen_at and now - self.face_seen_at > self.LOST_AFTER and self.head_angle != 90:
+                    print("[голова] человек ушёл — смотрю прямо")
+                    self._look(90)
+                time.sleep(0.05)
+                continue
 
-            if len(faces):
-                x, y, w, h = max(faces, key=lambda f: f[2] * f[3])  # ближайшее лицо
-                if now - self.face_seen_at > 10:      # человек появился после паузы
-                    print("[зрение] вижу человека!")
-                    self.body.send("EMO:happy")
-                    self.body.send("ANIM:wave")
-                self.face_seen_at = now
+            x, y, w, h = face
+            if now - self.face_seen_at > 10:      # человек появился после паузы
+                self._greet()
+            self.face_seen_at = now
 
-                if not self.paused.is_set() and now - last_send > 0.25:
-                    cx = (x + w / 2) / 320            # 0..1, где лицо по горизонтали
-                    if self.mirror:
-                        cx = 1 - cx
-                    target = 90 + (cx - 0.5) * 80     # 50..130 градусов
-                    self.head_angle += (target - self.head_angle) * 0.4   # плавно
-                    self.body.send(f"HEAD:{int(self.head_angle)}")
-                    cy = (y + h / 2) / 240            # 0..1, где лицо по вертикали
-                    nod_target = 90 + (0.5 - cy) * 40  # лицо выше -> голова вверх
-                    self.nod_angle += (nod_target - self.nod_angle) * 0.4
-                    self.body.send(f"NOD:{int(self.nod_angle)}")
-                    last_send = now
+            if not self.paused.is_set() and now - last_send > 0.25:
+                cx = (x + w / 2) / 320            # 0..1, где лицо по горизонтали
+                if self.mirror:
+                    cx = 1 - cx
+                target = 90 + (cx - 0.5) * 80     # 50..130 градусов
+                self._look(self.head_angle + (target - self.head_angle) * 0.4)   # плавно
+                cy = (y + h / 2) / 240            # 0..1, где лицо по вертикали
+                nod_target = 90 + (0.5 - cy) * 40  # лицо выше -> голова вверх
+                self.nod_angle += (nod_target - self.nod_angle) * 0.4
+                self.body.send(f"NOD:{int(self.nod_angle)}")
+                last_send = now
             time.sleep(0.05)
 
 
@@ -433,7 +495,10 @@ def listen_loop(body, brain, voice, eyes, lang):
             ans = {"say": "Ой, у меня что-то с мозгом. Попробуй ещё раз.", "emotion": "confused", "action": "none"}
         print(f"[робот:{ans['lang']}] {ans['say']}  ({ans['emotion']}, {ans['action']})")
         body.send(f"EMO:{ans['emotion']}")
-        if ans["action"] in ACTION_CMDS:
+        if ans["action"] == "search":
+            if eyes:
+                eyes.search()
+        elif ans["action"] in ACTION_CMDS:
             for cmd in ACTION_CMDS[ans["action"]]:
                 body.send(cmd)
         elif ans["action"] != "none":
@@ -526,15 +591,13 @@ def main():
         return
 
     lang = args.lang
-    eyes = None
-    if not args.no_camera:
-        eyes = Eyes(body, args.camera, mirror=not args.no_mirror)
-        eyes.start()
+    eyes = Eyes(body, args.camera, mirror=not args.no_mirror, use_camera=not args.no_camera)
+    eyes.start()
 
     voice = Voice()
     brain = Brain()
     body.send("EMO:wake")
-    body.send("ANIM:wave")
+    eyes.search()   # при старте один раз ищет человека, потом смотрит прямо
     try:
         listen_loop(body, brain, voice, eyes, lang)
     except KeyboardInterrupt:
