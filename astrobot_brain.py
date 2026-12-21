@@ -44,7 +44,14 @@ import serial.tools.list_ports
 
 # ---------------------------------------------------------------- настройки
 
-WAKE_WORDS = ["астро", "astro", "աստրո"]      # обращение к роботу
+# Обращение к роботу. Распознавание часто слышит "Астро" как "Астра", "остро", "astra", "Աստր..." —
+# поэтому ловим похожие варианты на всех трёх языках. Свои слова можно добавить в .env:
+#   ASTROBOT_WAKE=робот,малыш
+WAKE_RE = re.compile(
+    r"астробот|\b[аоa]стр[оауыe]?\b|astrobot|\b[ao]str[oa]?\b|\bastro\w*|աստր\w*|ասթր\w*"
+    + "".join(rf"|\b{re.escape(w.strip().lower())}\b"
+              for w in os.environ.get("ASTROBOT_WAKE", "").split(",") if w.strip()),
+    re.I)
 # Разговор как с умной колонкой: один раз "Астро" — и дальше говорите без него.
 # Если после ответа робота молчать FOLLOWUP_WAIT секунд — разговор закончен, снова нужно "Астро".
 FOLLOWUP_WAIT = float(os.environ.get("ASTROBOT_FOLLOWUP", "3"))
@@ -460,9 +467,14 @@ def recognize_any(rec, audio, main_lang):
         return code, text, conf
 
     with concurrent.futures.ThreadPoolExecutor(len(LANGS)) as ex:
-        results = list(ex.map(one, LANGS))
-    code, text, conf = max(results, key=lambda r: r[2])
-    return (text, code) if text else ("", main_lang)
+        results = [r for r in ex.map(one, LANGS) if r[1]]
+    if not results:
+        return "", main_lang
+    # если в каком-то из вариантов слышно "Астро" — берём лучший из таких вариантов,
+    # даже если другой язык был "увереннее" (короткое имя легко спутать)
+    called = [r for r in results if WAKE_RE.search(r[1])]
+    code, text, conf = max(called or results, key=lambda r: r[2])
+    return text, code
 
 
 def listen_loop(body, brain, voice, eyes, lang):
@@ -535,16 +547,15 @@ def listen_loop(body, brain, voice, eyes, lang):
             continue
 
         low = text.lower()
-        called = any(w in low for w in WAKE_WORDS)
+        called = bool(WAKE_RE.search(low))
         if not called and not in_conversation:
             print(f"[слух] (не мне) {text}")
             continue
         print(f"[человек:{heard_lang}] {text}")
 
         # сказали только "Астро" — отзываемся и слушаем дальше
-        rest = re.sub(r"[^\w\s]", " ", low)
-        for w in WAKE_WORDS:
-            rest = rest.replace(w, " ")
+        rest = re.sub(r"[^\w\s]", " ", WAKE_RE.sub(" ", low))
+        rest = re.sub(r"\b(привет|эй|hey|hi|բարև)\b", " ", rest)   # "Привет, Астро" — тоже просто зов
         if called and not rest.strip():
             in_conversation = True
             yes = LANGS[heard_lang]["yes"]
