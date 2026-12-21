@@ -9,13 +9,17 @@
 //   - принимает команды от ноутбука по USB (115200 бод, строка + '\n')
 //   - сам по себе: моргает, оглядывается, радуется касанию, засыпает
 //
+//  Экран: OLED 128x64 (живые глаза) ИЛИ временно LCD 16x2 с I2C-платой (лицо-смайлик).
+//   Прошивка сама находит, какой подключён: OLED 0x3C, LCD 0x27 или 0x3F. Провода у обоих одинаковые.
+//
 //  Библиотеки (Arduino IDE -> Менеджер библиотек):
 //   - Adafruit SSD1306   (поставит и Adafruit GFX)
+//   - LiquidCrystal I2C  (Frank de Brabander)
 //   - FluxGarage RoboEyes
 //   - Servo (уже встроена)
 //
 //  Подключение:
-//   OLED  VCC->5V, GND->GND, SDA->A4, SCL->A5
+//   OLED или LCD 16x2 I2C:  VCC->5V, GND->GND, SDA->A4, SCL->A5
 //   Серва шеи         сигнал -> D9
 //   Серва левого плеча сигнал -> D10
 //   Серва правого плеча сигнал -> D11
@@ -44,6 +48,7 @@
 #include <Wire.h>
 #include <Servo.h>
 #include <Adafruit_SSD1306.h>
+#include <LiquidCrystal_I2C.h>
 #include <FluxGarage_RoboEyes.h>   // подключать последней: она объявляет N, E, S, W, DEFAULT...
 
 // ---------- Настройки, которые подгоняются под вашу механику ----------
@@ -77,6 +82,14 @@ const unsigned long MOOD_HOLD = 6000UL;
 #define SCREEN_HEIGHT 64
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 RoboEyes<Adafruit_SSD1306> roboEyes(display);
+
+// ---------- Временный экран LCD 16x2: лицо из символов ----------
+LiquidCrystal_I2C* lcd = nullptr;
+enum Face { F_DEFAULT, F_HAPPY, F_LAUGH, F_ANGRY, F_TIRED, F_CONFUSED, F_NERVOUS, F_LISTEN, F_THINK, F_SLEEP };
+byte lcdFace = F_DEFAULT;
+char lcdLook = 'c';               // l, r, u, d, c — куда смотрит
+bool lcdDirty = true;
+unsigned long lcdBlinkUntil = 0, lcdNextBlink = 0;
 
 // ---------- Сервы ----------
 const byte NUM_JOINTS = 5;
@@ -115,6 +128,7 @@ byte cmdLen = 0;
 unsigned long lastActivity = 0;
 unsigned long moodUntil = 0;     // 0 = эмоция постоянная
 bool hasOled = false;
+bool i2cFound(byte addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
 bool isSleeping = false;
 bool isTired = false;
 bool lastTouchHead = false, lastTouchBody = false;
@@ -208,6 +222,52 @@ void animTick() {
   animNext = millis() + wait;
 }
 
+// ---------- LCD: рисуем лицо ----------
+void lcdSetFace(byte f) { lcdFace = f; lcdDirty = true; }
+
+void lcdDraw() {
+  // глаза и подпись для каждой эмоции (только ASCII — в LCD нет кириллицы)
+  const char* eyes; const char* label;
+  bool blink = millis() < lcdBlinkUntil && lcdFace != F_SLEEP;
+  switch (lcdFace) {
+    case F_HAPPY:    eyes = "^   ^"; label = "happy"; break;
+    case F_LAUGH:    eyes = ">   <"; label = "ha-ha!"; break;
+    case F_ANGRY:    eyes = "\\   /"; label = "grrr"; break;
+    case F_TIRED:    eyes = "-   -"; label = "tired"; break;
+    case F_CONFUSED: eyes = "o   O"; label = "hmm?"; break;
+    case F_NERVOUS:  eyes = "O   O"; label = "oops..."; break;
+    case F_LISTEN:   eyes = "O   O"; label = "listening"; break;
+    case F_THINK:    eyes = "o   o"; label = "thinking..."; break;
+    case F_SLEEP:    eyes = "-   -"; label = "zzz"; break;
+    default:         eyes = "O   O"; label = ""; break;
+  }
+  if (blink) eyes = "-   -";
+  // куда смотрит: лицо сдвигается по экрану
+  byte col = 5;
+  if (lcdLook == 'l') col = 1; else if (lcdLook == 'r') col = 10;
+  byte row = (lcdLook == 'd') ? 1 : 0;
+  lcd->clear();
+  lcd->setCursor(col, row);
+  lcd->print(eyes);
+  lcd->setCursor(0, row ? 0 : 1);
+  lcd->print(F("AstroBot "));
+  lcd->print(label);
+}
+
+void lcdTick() {
+  if (!lcd) return;
+  unsigned long now = millis();
+  if (now > lcdNextBlink && lcdFace != F_SLEEP) {   // моргаем раз в 3–6 сек
+    lcdBlinkUntil = now + 150;
+    lcdNextBlink = now + 3000 + random(3000);
+    lcdDirty = true;
+  }
+  static bool wasBlink = false;
+  bool isBlink = now < lcdBlinkUntil;
+  if (wasBlink != isBlink) { wasBlink = isBlink; lcdDirty = true; }
+  if (lcdDirty) { lcdDirty = false; lcdDraw(); }
+}
+
 // ---------- Эмоции глаз ----------
 void eyesAwake() {
   roboEyes.open();
@@ -231,19 +291,19 @@ void setEmotionRam(const char* e) {
   if (isSleeping && strcmp_P(e, PSTR("sleep")) != 0) eyesAwake();
   isTired = false;
 
-  if      (!strcmp_P(e, PSTR("happy")))    { roboEyes.setMood(HAPPY); transient = true; }
-  else if (!strcmp_P(e, PSTR("angry")))    { roboEyes.setMood(ANGRY); transient = true; }
-  else if (!strcmp_P(e, PSTR("tired")))    { roboEyes.setMood(TIRED); }
-  else if (!strcmp_P(e, PSTR("default")))  { roboEyes.setMood(DEFAULT); }
-  else if (!strcmp_P(e, PSTR("laugh")))    { roboEyes.setMood(HAPPY); roboEyes.anim_laugh(); transient = true; }
-  else if (!strcmp_P(e, PSTR("confused"))) { roboEyes.setMood(DEFAULT); roboEyes.anim_confused(); transient = true; }
-  else if (!strcmp_P(e, PSTR("nervous")))  { roboEyes.setMood(DEFAULT); roboEyes.setSweat(ON); transient = true; }
-  else if (!strcmp_P(e, PSTR("listen")))   { roboEyes.setMood(DEFAULT); roboEyes.setIdleMode(OFF);
+  if      (!strcmp_P(e, PSTR("happy")))    { lcdSetFace(F_HAPPY); roboEyes.setMood(HAPPY); transient = true; }
+  else if (!strcmp_P(e, PSTR("angry")))    { lcdSetFace(F_ANGRY); roboEyes.setMood(ANGRY); transient = true; }
+  else if (!strcmp_P(e, PSTR("tired")))    { lcdSetFace(F_TIRED); roboEyes.setMood(TIRED); }
+  else if (!strcmp_P(e, PSTR("default")))  { lcdSetFace(F_DEFAULT); roboEyes.setMood(DEFAULT); }
+  else if (!strcmp_P(e, PSTR("laugh")))    { lcdSetFace(F_LAUGH); roboEyes.setMood(HAPPY); roboEyes.anim_laugh(); transient = true; }
+  else if (!strcmp_P(e, PSTR("confused"))) { lcdSetFace(F_CONFUSED); roboEyes.setMood(DEFAULT); roboEyes.anim_confused(); transient = true; }
+  else if (!strcmp_P(e, PSTR("nervous")))  { lcdSetFace(F_NERVOUS); roboEyes.setMood(DEFAULT); roboEyes.setSweat(ON); transient = true; }
+  else if (!strcmp_P(e, PSTR("listen")))   { lcdSetFace(F_LISTEN); roboEyes.setMood(DEFAULT); roboEyes.setIdleMode(OFF);
                                      roboEyes.setPosition(DEFAULT); roboEyes.setCuriosity(ON); }
-  else if (!strcmp_P(e, PSTR("think")))    { roboEyes.setIdleMode(OFF); roboEyes.setPosition(NE); }
-  else if (!strcmp_P(e, PSTR("idle")))     { roboEyes.setMood(DEFAULT); roboEyes.setIdleMode(ON, 2, 2); }
-  else if (!strcmp_P(e, PSTR("wake")))     { eyesAwake(); roboEyes.setMood(DEFAULT); }
-  else if (!strcmp_P(e, PSTR("sleep")))    { roboEyes.setMood(TIRED); roboEyes.setAutoblinker(OFF);
+  else if (!strcmp_P(e, PSTR("think")))    { lcdSetFace(F_THINK); roboEyes.setIdleMode(OFF); roboEyes.setPosition(NE); }
+  else if (!strcmp_P(e, PSTR("idle")))     { lcdSetFace(F_DEFAULT); roboEyes.setMood(DEFAULT); roboEyes.setIdleMode(ON, 2, 2); }
+  else if (!strcmp_P(e, PSTR("wake")))     { lcdSetFace(F_DEFAULT); eyesAwake(); roboEyes.setMood(DEFAULT); }
+  else if (!strcmp_P(e, PSTR("sleep")))    { lcdSetFace(F_SLEEP); roboEyes.setMood(TIRED); roboEyes.setAutoblinker(OFF);
                                      roboEyes.setIdleMode(OFF); roboEyes.close(); isSleeping = true; }
   else { Serial.print(F("ERR:EMO:")); Serial.println(e); return; }
 
@@ -252,6 +312,8 @@ void setEmotionRam(const char* e) {
 
 void setLook(const char* d) {
   roboEyes.setIdleMode(OFF);
+  lcdLook = d[0] == 'l' || d[0] == 'r' || d[0] == 'u' || d[0] == 'd' ? d[0] : 'c';
+  lcdDirty = true;
   if      (!strcmp_P(d, PSTR("left")))   roboEyes.setPosition(W);
   else if (!strcmp_P(d, PSTR("right")))  roboEyes.setPosition(E);
   else if (!strcmp_P(d, PSTR("up")))     roboEyes.setPosition(N);
@@ -264,7 +326,7 @@ void handleCommand(char* c) {
   lastActivity = millis();
   // любая команда = рядом кто-то есть: просыпаемся / перестаём скучать
   if (isSleeping && strncmp_P(c, PSTR("EMO:"), 4) != 0) setEmotion(F("wake"));
-  else if (isTired) { roboEyes.setMood(DEFAULT); isTired = false; }
+  else if (isTired) { roboEyes.setMood(DEFAULT); lcdSetFace(F_DEFAULT); isTired = false; }
 
   if (!strncmp_P(c, PSTR("EMO:"), 4))        setEmotionRam(c + 4);
   else if (!strncmp_P(c, PSTR("LOOK:"), 5))  setLook(c + 5);
@@ -341,12 +403,14 @@ void checkIdle() {
     restPose();
   } else if (!isSleeping && !isTired && quiet > TIRED_AFTER) {
     roboEyes.setMood(TIRED);
+    lcdSetFace(F_TIRED);
     isTired = true;
   }
   if (moodUntil && millis() > moodUntil) {
     moodUntil = 0;
     roboEyes.setMood(DEFAULT);
     roboEyes.setSweat(OFF);
+    lcdSetFace(F_DEFAULT);
   }
 }
 
@@ -369,12 +433,23 @@ void setup() {
   lastTouchBody = digitalRead(PIN_TOUCH_BODY);
 
   // без экрана робот всё равно работает: сервы, касания, команды
+  Serial.println(F("BOOT"));
   Wire.begin();
-  Wire.beginTransmission(0x3C);     // если экран чёрный — попробуйте 0x3D
-  hasOled = Wire.endTransmission() == 0 && display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  Wire.setWireTimeout(3000, true);  // если I2C-провода перепутаны — не зависаем навсегда
+  Serial.print(F("I2C:"));            // какие устройства видны на шине (для проверки проводов)
+  for (byte addr = 8; addr < 120; addr++) if (i2cFound(addr)) { Serial.print(' '); Serial.print(addr, HEX); }
+  Serial.println(Wire.getWireTimeoutFlag() ? F(" (таймаут: проверьте SDA/SCL)") : F(""));
+  Wire.clearWireTimeoutFlag();
+  hasOled = i2cFound(0x3C) && display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
   if (hasOled) {
     Wire.setClock(400000);          // быстрее I2C = плавнее глаза
     roboEyes.begin(SCREEN_WIDTH, SCREEN_HEIGHT, 50);
+  } else if (i2cFound(0x27) || i2cFound(0x3F)) {   // временный LCD 16x2
+    lcd = new LiquidCrystal_I2C(i2cFound(0x27) ? 0x27 : 0x3F, 16, 2);
+    lcd->init();
+    lcd->backlight();
+    randomSeed(analogRead(A0));
+    Serial.println(F("LCD 16x2 найден"));
   } else {
     Serial.println(F("ERR:OLED (экран не найден, работаю без глаз)"));
   }
@@ -397,4 +472,5 @@ void loop() {
   animTick();
   moveTick();
   if (hasOled) roboEyes.update();
+  lcdTick();
 }
