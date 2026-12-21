@@ -58,6 +58,7 @@ WAKE_RE = re.compile(
 # Разговор как с умной колонкой: один раз "Астро" — и дальше говорите без него.
 # Если после ответа робота молчать FOLLOWUP_WAIT секунд — разговор закончен, снова нужно "Астро".
 FOLLOWUP_WAIT = float(os.environ.get("ASTROBOT_FOLLOWUP", "3"))
+PHRASE_LIMIT = 30             # сек: самая длинная фраза за один раз
 EDGE_TIMEOUT = 3.0            # сек: сколько ждать основной голос
 BYE_WORDS = ["пока", "хватит", "стоп", "до свидания", "bye", "stop", "ցտեսություն"]
 LLM_BACKEND = os.environ.get("ASTROBOT_LLM", "gemini" if os.environ.get("GEMINI_API_KEY") else "claude")
@@ -484,7 +485,11 @@ def listen_loop(body, brain, voice, eyes, lang):
     import speech_recognition as sr
 
     rec = sr.Recognizer()
-    rec.pause_threshold = 0.6     # сколько тишины = фраза закончилась
+    # Сколько тишины = фраза закончилась. Слишком мало — длинная фраза режется на первой паузе
+    # ("Астро, расскажи... [вдох] ...про космос" -> слышит только "Астро, расскажи").
+    rec.pause_threshold = float(os.environ.get("ASTROBOT_PAUSE", "1.2"))
+    rec.non_speaking_duration = 0.5
+    rec.dynamic_energy_threshold = False   # порог громкости не "уползает" вверх во время разговора
     mic = sr.Microphone()
     source = mic.__enter__()   # микрофон открываем один раз: переоткрытие на каждую фразу — лишние задержки
     print("[слух] калибрую шум, помолчите секунду...")
@@ -540,7 +545,7 @@ def listen_loop(body, brain, voice, eyes, lang):
             pass
         try:
             # в разговоре ждём начала фразы только FOLLOWUP_WAIT секунд
-            audio = rec.listen(source, timeout=FOLLOWUP_WAIT if in_conversation else 5, phrase_time_limit=10)
+            audio = rec.listen(source, timeout=FOLLOWUP_WAIT if in_conversation else 5, phrase_time_limit=PHRASE_LIMIT)
         except sr.WaitTimeoutError:
             if in_conversation:
                 end_conversation("тишина")
